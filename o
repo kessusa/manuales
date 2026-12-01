@@ -3,3 +3,19 @@ from auth_permission p
 join django_content_type ct on ct.id = p.content_type_id
 where p.codename in ('view_waf', 'change_waf_rules', 'view_anti_ddos', 'change_anti_ddos')
 order by p.codename, ct.app_label;
+
+
+-- a) Duplicate ids in content types
+select id, count(*) from django_content_type group by id having count(*) > 1;
+
+-- b) Duplicate ids in permissions
+select id, count(*) from auth_permission group by id having count(*) > 1;
+
+-- c) Content types of the hosting app (target of the fix)
+select id, app_label, model from django_content_type
+where app_label = 'hosting' order by model;
+
+-- d) Raw permission rows, without joins
+select id, codename, name, content_type_id from auth_permission
+where codename in ('view_waf', 'change_waf_rules', 'view_anti_ddos', 'change_anti_ddos')
+order by codename, id;
