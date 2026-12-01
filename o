@@ -1,0 +1,5 @@
+select p.id, p.codename, ct.app_label, ct.model
+from auth_permission p
+join django_content_type ct on ct.id = p.content_type_id
+where p.codename in ('view_waf', 'change_waf_rules', 'view_anti_ddos', 'change_anti_ddos')
+order by p.codename, ct.app_label;
