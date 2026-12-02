@@ -1,0 +1,170 @@
+import logging
+
+import requests
+import urllib3
+
+from bookmark.settings import (
+    INETPORTAL_BASE_URL,
+    INETPORTAL_USERNAME,
+    INETPORTAL_PASSWORD,
+)
+
+urllib3.disable_warnings()
+logger = logging.getLogger(__name__)
+
+
+class InetPortalV2:
+    """INET Portal connector for the full VIP inventory export (Jeremie request)."""
+
+    def __init__(self):
+        self.base_url = INETPORTAL_BASE_URL
+        self.username = INETPORTAL_USERNAME
+        self.password = INETPORTAL_PASSWORD
+        self.token = None
+
+        self.headers = {
+            'accept': 'application/json',
+            'Content-Type': 'application/json'
+        }
+
+        self.connection_args = {
+            'proxies': {'https': None},
+            'headers': self.headers,
+            'verify': False,
+            'timeout': 60
+        }
+
+    # # Login / Token
+    def get_token(self):
+        self.connection_args['headers'] = {
+            'accept': 'application/json',
+            'Content-Type': 'application/x-www-form-urlencoded'
+        }
+
+        auth_data = {
+            'grant_type': 'password',
+            'username': self.username,
+            'password': self.password,
+            'scope': '',
+            'client_id': 'string',
+            'client_secret': ''
+        }
+
+        try:
+            response = requests.post(f'{self.base_url}/token', data=auth_data, **self.connection_args)
+        except requests.RequestException as exc:
+            logger.error(f'INET Portal: /token request failed: {exc}')
+            return None
+
+        if response.status_code == 200:
+            self.token = response.json().get('access_token')
+            return self.token
+
+        logger.error(f'INET Portal: /token returned {response.status_code}: {response.text[:300]}')
+        return None
+
+    def get_loadbalancer(self, params):
+        response = None
+        try:
+            for attempt in range(2):
+                if attempt or not self.token:
+                    if not self.get_token():
+                        return None
+
+                self.connection_args['headers'] = {
+                    **self.headers,
+                    'Authorization': f'Bearer {self.token}'
+                }
+
+                response = requests.get(f'{self.base_url}/loadbalancer', params=params, **self.connection_args)
+                if response.status_code == 200:
+                    return response.json().get('data', [])
+                if response.status_code != 401:
+                    break
+        except requests.RequestException as exc:
+            logger.error(f'INET Portal: /loadbalancer request failed (page {params.get("page")}): {exc}')
+            return None
+
+        logger.error(
+            f'INET Portal: /loadbalancer returned {response.status_code} (page {params.get("page")}): '
+            f'{response.text[:300]}'
+        )
+        return None
+
+    def get_all_loadbalancers(self, techno='all', page_size=100, max_pages=1000):
+        """Page through /loadbalancer with an empty search. Returns the full list, or None if any page fails."""
+        loadbalancers = []
+        previous_first_name = None
+
+        for page in range(max_pages):
+            params = {
+                'page': page,
+                'limit': page_size,
+                'search_string': '',
+                'techno': techno,
+            }
+            data = self.get_loadbalancer(params)
+            if data is None:
+                logger.error(f'INET Portal: export aborted at page {page}')
+                return None
+            if not data:
+                break
+
+            # Guard against an API that ignores the page param and keeps returning page 0
+            first_name = data[0].get('name')
+            if page and first_name == previous_first_name:
+                logger.warning(f'INET Portal: page {page} repeats the previous page, stopping pagination')
+                break
+            previous_first_name = first_name
+
+            loadbalancers.extend(data)
+            logger.info(f'INET Portal: page {page} -> {len(data)} VIPs (total {len(loadbalancers)})')
+            if len(data) < page_size:
+                break
+        else:
+            logger.warning(f'INET Portal: reached max_pages={max_pages}, export may be incomplete')
+
+        return loadbalancers
+
+    @staticmethod
+    def get_vip_inventory_rows(loadbalancers):
+        """Flatten INET loadbalancer items into one row per pool member (one row per VIP if it has no members)."""
+        rows = []
+        for item in loadbalancers:
+            frontend = item.get('frontend') or {}
+            vip_ports = frontend.get('port') or []
+            if not isinstance(vip_ports, list):
+                vip_ports = [vip_ports]
+
+            vip_row = {
+                'vip_name': item.get('name'),
+                'vip_ip': frontend.get('ip'),
+                'vip_ports': ';'.join(str(port) for port in vip_ports),
+                'vip_enabled': item.get('enabled'),
+            }
+
+            members_found = False
+            for pool in item.get('pool') or []:
+                for member in pool.get('members') or []:
+                    members_found = True
+                    rows.append({
+                        **vip_row,
+                        'pool_name': pool.get('name'),
+                        'pool_status': pool.get('state'),
+                        'pool_server_ip': member.get('ip'),
+                        'pool_server_port': member.get('port'),
+                        'pool_server_status': member.get('state') or member.get('status'),
+                    })
+
+            if not members_found:
+                pools = item.get('pool') or [{}]
+                rows.append({
+                    **vip_row,
+                    'pool_name': pools[0].get('name'),
+                    'pool_status': pools[0].get('state'),
+                    'pool_server_ip': None,
+                    'pool_server_port': None,
+                    'pool_server_status': None,
+                })
+
+        return rows
