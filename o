@@ -1,0 +1,177 @@
+# DEV: recuperar accesos y terminar de pasar los permisos a `hosting`
+
+**Situación actual en DEV:**
+- `setval` ejecutados en `django_content_type`, `auth_permission` y `auth_group_permissions`.
+- Content types de `hosting` creados con `create_contenttypes` / `create_permissions` (`aviiwaf` = 144, `antiddos` = 151).
+- `change_waf_rules` creado a mano desde la UI en `hosting | avi iwaf`.
+- **No** se ha ejecutado ningún UPDATE de `auth_permission`.
+- Problema: **te has quedado sin accesos a todo en DEV.**
+
+Los `setval` y la creación de permisos no quitan accesos. La causa más probable es que los grupos se quedaron sin permisos (un `ldap_user` que falló a mitad, después del `permissions.clear()`) o que tu usuario perdió grupos o el flag de superuser (sincronización LDAP al iniciar sesión).
+
+---
+
+## 0. Comprobar que estás en DEV
+
+```bash
+python manage.py shell -c "from django.db import connection; print(connection.settings_dict['HOST'], connection.settings_dict['NAME'])"
+```
+
+---
+
+## 1. Diagnóstico
+
+```bash
+python manage.py shell
+```
+
+```python
+from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Group
+
+user = get_user_model().objects.get(username='<your_username>')
+print('active:', user.is_active, 'superuser:', user.is_superuser)
+print('groups:', list(user.groups.values_list('name', flat=True)))
+print('permissions:', len(user.get_all_permissions()))
+
+for group in Group.objects.order_by('name'):
+    print(group.id, group.name, group.permissions.count())
+```
+
+| Resultado | Causa | Paso |
+|---|---|---|
+| Tienes grupos y esos grupos tienen 0 permisos | `ldap_user` falló a mitad | 3 |
+| No tienes grupos, o `superuser` es False cuando antes era True | Sincronización LDAP o login | 2 y 3 |
+| Todo parece bien pero no ves nada | Revisar el check de la vista o el navbar | Pásame la salida |
+
+Apunta también si hay **grupos duplicados** con el mismo nombre (pasó en el 3637). `ldap_user` puede estar llenando uno y tu usuario estar en el otro.
+
+---
+
+## 2. Recuperar el acceso ya (solo DEV)
+
+En el mismo shell:
+
+```python
+user.is_superuser = True
+user.save(update_fields=['is_superuser'])
+```
+
+Con esto vuelves a trabajar. Para probar Edit Rules usarás **otro usuario sin superuser** (paso 6).
+
+---
+
+## 3. Volver a ejecutar `ldap_user` y capturar el error
+
+```bash
+python manage.py ldap_user
+```
+
+- **Si termina sin error:** repite el diagnóstico del paso 1. Los grupos deben volver a tener permisos.
+- **Si falla:** copia el traceback completo. Errores probables:
+  - `IntegrityError ... duplicate key ... auth_group_permissions_pkey`: la secuencia sigue detrás de algún id. Vuelve a ejecutar el `setval` de `auth_group_permissions` y relanza.
+  - `MultipleObjectsReturned`: hay grupos o permisos duplicados del dump. Mira el paso 4.
+
+Comprobación por SQL:
+
+```sql
+select g.id, g.name, count(gp.id) as perms
+from auth_group g
+left join auth_group_permissions gp on gp.group_id = g.id
+group by g.id, g.name
+order by g.name;
+```
+
+---
+
+## 4. Solo si el paso 3 falla por duplicados
+
+```sql
+-- duplicated groups
+select name, count(*) from auth_group group by name having count(*) > 1;
+
+-- duplicated ids
+select id, count(*) from auth_group group by id having count(*) > 1;
+select id, count(*) from auth_group_permissions group by id having count(*) > 1;
+```
+
+Si salen filas, **no borres nada todavía**: pásame el resultado y lo saneamos como en el 3637 (deduplicar por `ctid` y añadir las PK o uniques que falten).
+
+---
+
+## 5. Terminar de pasar los permisos a `hosting`
+
+`change_waf_rules` ya está creado a mano en `hosting | avi iwaf`, así que **no** hay que mover el 641. Hacerlo dejaría dos `change_waf_rules` en `hosting`.
+
+Primero, comprueba qué hay:
+
+```sql
+select p.id, p.codename, p.content_type_id, ct.app_label, ct.model
+from auth_permission p
+join django_content_type ct on ct.id = p.content_type_id
+where p.codename in ('view_waf', 'change_waf_rules', 'view_anti_ddos', 'change_anti_ddos')
+order by p.codename, p.id;
+```
+
+Mueve solo los que **no** tengan ya una versión en `hosting`:
+
+```sql
+begin;
+
+update auth_permission set content_type_id = 144
+where id = 446;           -- view_waf -> hosting.aviiwaf
+
+update auth_permission set content_type_id = 151
+where id in (645, 646);   -- view_anti_ddos, change_anti_ddos -> hosting.antiddos
+
+-- each update must report the expected rows (1 and 2); otherwise: rollback;
+select p.id, p.codename, ct.app_label, ct.model
+from auth_permission p
+join django_content_type ct on ct.id = p.content_type_id
+where p.id in (446, 645, 646);
+
+commit;
+```
+
+Después:
+
+```bash
+python manage.py ldap_user
+```
+
+`ldap_user` asigna por codename, así que el `change_waf_rules` nuevo de `hosting` también llegará a los grupos.
+
+---
+
+## 6. Probar con un usuario sin superuser
+
+```bash
+python manage.py shell -c "from django.contrib.auth import get_user_model; u = get_user_model().objects.get(username='<netsec_user>'); print(u.is_superuser, u.has_perm('hosting.view_waf'), u.has_perm('hosting.change_waf_rules'), u.has_perm('hosting.view_anti_ddos'), u.has_perm('hosting.change_anti_ddos'))"
+```
+
+Esperado: `False True True True True`.
+
+En el navegador, con ese usuario:
+- la página WAF carga, se ve **Edit Rules** y la edición se guarda;
+- la página Anti-DDoS carga.
+
+---
+
+## 7. Qué NO hacer
+
+- No mover el 641 a `hosting`: ya existe el `change_waf_rules` creado a mano.
+- No ejecutar `remove_stale_contenttypes`: borraría en cascada permisos de `rss` que siguen asignados.
+- No ejecutar `makemigrations` ni aplicar migraciones de `rss` con `DeleteModel`: `hosting` no tiene migraciones y se generaría un borrado de tablas.
+- No borrar grupos ni permisos duplicados sin revisarlos antes.
+
+---
+
+## Checklist
+
+- [ ] 0. Conexión = DEV
+- [ ] 1. Diagnóstico ejecutado y causa identificada
+- [ ] 2. Acceso recuperado (superuser en DEV)
+- [ ] 3. `ldap_user` termina sin error y los grupos tienen permisos
+- [ ] 4. (Si aplica) duplicados revisados
+- [ ] 5. `view_waf` (446) y anti-ddos (645, 646) en `hosting`; `change_waf_rules` solo una vez en `hosting`
+- [ ] 6. Prueba con un usuario sin superuser OK
