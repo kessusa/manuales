@@ -1,0 +1,42 @@
+# EMEAPLAYFLOWS-3989 — Add a new filter "FILE TRANSFER"
+
+**What's the input?**
+Playflows rules (tag, source/destination IPs and object names) and the list of File Transfer IPs given in the ticket.
+
+**What's the output?**
+A new "File Transfer" category and filter in the Firewall Rules Review. These rules no longer appear under "Ext-Routed".
+
+**What's the logic applied?**
+A rule is File Transfer when all of these are true:
+- its tag contains DMZI_PRES and not BASTION
+- its source or destination contains one of the listed IPs
+- its source or destination has an object whose name starts with "EXT"
+
+File Transfer rules are excluded from the External Routed calculation, so a rule is never in both categories. The result is stored in a new field `file_transfer`, calculated by `playflows_tag`.
+
+**How to test?**
+Go to Firewall Rules Review → External → File Transfer. Only DMZI_PRES rules (not BASTION) with a listed IP and an EXT object are shown, and none of them appear under "Routed".
+
+**DB changes / commands**
+- New column `file_transfer` in `pf_rule` (boolean, default false).
+- No new scheduled task. `playflows_tag` and `playflows_rules_categories` keep their current schedule (categories must run after `playflows_tag`).
+
+---
+
+# EMEAPLAYFLOWS-4038 — Improve the filtering of external VPN
+
+**What's the input?**
+Playflows rules (action, source and destination IPs) and the internal IP ranges used for External Routed (EMEAPLAYFLOWS-3159).
+
+**What's the output?**
+The "Ext-VPN" category and the External → VPN filter in the Firewall Rules Review now only show encrypt rules with an external IP.
+
+**What's the logic applied?**
+A rule is Ext-VPN if its action contains "encrypt" and at least one source or destination IP is external. The external IP check reuses the External Routed SQL condition. The result is stored in a new field `external_vpn`, calculated by `playflows_tag`. The category and the filter read this field instead of the action.
+
+**How to test?**
+Go to Firewall Rules Review → External → VPN. Only encrypt rules with an external IP are shown. Encrypt rules with only internal IPs (e.g. EMEA_SA_PRD_DMZI_APPL_WIFI) no longer appear.
+
+**DB changes / commands**
+- New column `external_vpn` in `pf_rule` (boolean, default false).
+- No new scheduled task. `playflows_tag` and `playflows_rules_categories` keep their current schedule (categories must run after `playflows_tag`).
