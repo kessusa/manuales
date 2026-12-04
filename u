@@ -1,0 +1,21 @@
+# EMEAPLAYFLOWS-3935 - INET Portal connection error
+
+## Root cause
+The INET portal token (JWT) expires after 30 minutes and does not return `expires_in`. The token was requested once and never renewed, so in long runs every `vs_name` processed after the 30 minutes failed silently. A single `vs_name` worked because it finished before expiry.
+
+## Solution (`API_cnx/inetportal.py`, `InetPortalV2`)
+- Token expiry is read from the JWT `exp` field and the token is renewed 60 s before it expires.
+- On 401/403 the token is renewed and the request is retried once.
+- Added request timeout (60 s).
+- Non-JSON responses and `null` fields (`administrative`, `frontend`, `pool`) no longer break the parsing; the method returns `None`.
+- Method signatures unchanged, so the WAF (`avi_iwaf`) and F5 ASM commands use the fix without changes.
+
+## Input
+`token`, `vs_name` (same as before).
+
+## Output
+Same dict as before (`get_vs_auid_and_status`, `get_data_to_enrich_f5_details`), or `None` if the VS cannot be retrieved.
+
+## How to test
+- Token lifetime checked from the Django shell: the JWT `exp` gives 1799 s (30 min) and `/token` returns no `expires_in`.
+- Full run: `python manage.py avi_iwaf --region emea` and the F5 ASM command over all `vs_name` (longer than 30 min) complete without errors.
