@@ -1,0 +1,89 @@
+"""
+Diagnostic command for EMEAPLAYFLOWS-3935 (INET Portal connection error).
+
+Logs in ONCE and keeps calling get_data with the same session for a given time,
+logging every HTTP response (status, elapsed time, content type, body preview).
+It stops at the first failure and prints how long the session lasted.
+
+Usage (dev / STG only):
+    python manage.py inet_session_probe --vs-name <one_vs> --minutes 30 --interval 30
+    python manage.py inet_session_probe --all-vs --minutes 30
+"""
+import logging
+import time
+from unittest import mock
+
+import requests
+from django.core.management.base import BaseCommand
+
+# TODO: adjust to the real INET portal connector used by WAF / F5 ASM
+from API_cnx.inet_portal import InetPortalApi
+
+logger = logging.getLogger(__name__)
+
+_original_request = requests.Session.request
+
+
+def _logged_request(session, method, url, *args, **kwargs):
+    """Wrap every HTTP call made by the connector and log the raw response."""
+    started = time.time()
+    try:
+        response = _original_request(session, method, url, *args, **kwargs)
+    except requests.RequestException as error:
+        logger.error(f'HTTP {method} {url} EXCEPTION after {round(time.time() - started, 1)}s: {error!r}')
+        raise
+    logger.warning(
+        f'HTTP {method} {url} status={response.status_code} '
+        f'elapsed={response.elapsed.total_seconds()}s '
+        f'content_type={response.headers.get("Content-Type")} '
+        f'body={response.text[:300]!r}'
+    )
+    return response
+
+
+class Command(BaseCommand):
+    help = 'Keep one INET portal session alive over time to find when/why get_data fails'
+
+    def add_arguments(self, parser):
+        parser.add_argument('--vs-name', help='Single vs_name to query repeatedly')
+        parser.add_argument('--all-vs', action='store_true', help='Loop over every vs_name')
+        parser.add_argument('--minutes', type=int, default=30, help='Total probe duration')
+        parser.add_argument('--interval', type=int, default=30, help='Seconds between rounds')
+
+    def handle(self, *args, **options):
+        inet = InetPortalApi()
+
+        # requests.get/post use a Session internally, so this patch logs every call
+        with mock.patch.object(requests.Session, 'request', _logged_request):
+            token = inet.login()  # TODO: adjust to the real login method
+            if not token:
+                self.stderr.write('Login failed')
+                return
+
+            vs_names = self.get_vs_names(inet, token, options)
+            deadline = time.time() + options['minutes'] * 60
+            started = time.time()
+            round_number = 0
+
+            while time.time() < deadline:
+                round_number += 1
+                for vs_name in vs_names:
+                    result = inet.get_data(token, vs_name)  # TODO: adjust signature
+                    elapsed = round(time.time() - started)
+                    if result is None:
+                        self.stderr.write(
+                            f'FAILED after {elapsed}s (round {round_number}) on vs_name={vs_name}. '
+                            f'Check the last HTTP log line above for status/body.'
+                        )
+                        return
+                    self.stdout.write(f'{elapsed}s round={round_number} vs_name={vs_name} OK')
+                time.sleep(options['interval'])
+
+            self.stdout.write(f'No failure after {options["minutes"]} minutes ({round_number} rounds)')
+
+    @staticmethod
+    def get_vs_names(inet, token, options):
+        if options['vs_name']:
+            return [options['vs_name']]
+        # TODO: use the same source of vs_names as the WAF / F5 ASM update command
+        return inet.get_vs_names(token)
