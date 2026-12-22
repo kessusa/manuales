@@ -1,0 +1,441 @@
+import ipaddress
+import json
+import logging
+import re
+from bisect import bisect_left
+from datetime import datetime
+from pathlib import Path
+
+from django.conf import settings
+from django.core.management.base import BaseCommand, CommandError
+from django.db.models import Q
+from openpyxl import Workbook, load_workbook
+from openpyxl.cell import WriteOnlyCell
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+from rss.filters import PlayflowsRuleFilter
+from rss.models import PlayflowsRule
+from rss.views import join_nat
+from utils.sql_filter import INTERNAL_CIDR_RANGES
+
+logger = logging.getLogger(__name__)
+
+REGIONS = ['emea', 'cis', 'amer', 'apac']
+
+# Same conditions as the "External Rules Type" filter in FirewallRulesReviewListView.
+# VPN and NAT rules carry their own action (encrypt / nat), so "accept" is only required on the other two.
+EXTERNAL_RULE_TYPES = [
+    ('NAT', Q(action__icontains='nat')),
+    ('VPN', Q(external_vpn=True)),
+    ('ROUTED', Q(external_routed=True, action__icontains='accept')),
+    ('FILE TRANSFER', Q(file_transfer=True, action__icontains='accept')),
+]
+BLOCKING_ACTIONS = Q(action__icontains='drop') | Q(action__icontains='deny') | Q(action__icontains='reject')
+
+# Same headers and order as EXPORT_FIREWALL_RULE_REVIEW in download_csv_stream_report
+RULE_HEADERS = [
+    'Rule Category', 'Tag Name', 'ID', 'Position', 'Section', 'Comment', 'Source', 'Destination', 'Service',
+    'Action', 'Status', 'Log', 'Hits', 'First Hit', 'Creation Date', 'Last Modified', 'Update Hit', 'Last Hit',
+    'Wideness', 'Application List', 'IPS Sensor', 'Expired rules', 'Technology', 'Manager', 'Domain',
+    'VPN Community', 'VPN Details',
+]
+QFR_HEADERS = [
+    'Categories History', 'Remediation Ticket', 'Remediation Status', 'Remediation Comment', 'Assignee',
+    'Remediation Date', 'Unique ID', 'SLA', 'Risk Level', 'Breached Date',
+]
+USER_HEADERS = [
+    'Associated Tickets in comment', "Requesters' email", 'Requesters data source', 'Last Send Mail Date',
+    'Admin in charge',
+]
+TP_HEADERS = ['Source TP Info', 'Destination TP Info']
+
+ACTION_RULE = {
+    'time-expired-accept': 'expired - accept',
+    'time-valid-accept': 'valid - accept',
+}
+RULES_BATCH_SIZE = 500
+
+MAPPING_CIDR_HEADER = 'CIDR'
+MAPPING_INFO_HEADER = 'Where match'
+MAPPING_CIDR_INDEX = 0  # Column A
+MAPPING_INFO_INDEX = 3  # Column D
+
+NOT_FOUND = 'Not found'
+MAX_CONTAINED_MATCHES = 10
+EXCEL_CELL_LIMIT = 32767
+TRUNCATED_SUFFIX = '\n... [truncated]'
+ILLEGAL_CHARACTERS = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+MAX_ROW_LINES = 8
+LINE_HEIGHT = 15
+
+HEADER_FILL = PatternFill('solid', fgColor='00875A')
+SECTION_FILL = PatternFill('solid', fgColor='D9EAD3')
+CELL_ALIGNMENT = Alignment(vertical='top', wrap_text=True)
+
+
+def parse_networks(value):
+    """Return the networks of an IP, subnet or 'start-end' range. Names and 'any' return an empty list."""
+    text = str(value).strip()
+    try:
+        if '-' in text:
+            start, end = [ipaddress.ip_address(part.strip()) for part in text.split('-', 1)]
+            return list(ipaddress.summarize_address_range(start, end))
+        return [ipaddress.ip_network(text, strict=False)]
+    except (ValueError, TypeError):
+        return []
+
+
+def as_list(value):
+    """Normalise a JSON field that can be a list, a single value, a JSON string or null."""
+    if isinstance(value, str) and value.strip().startswith('['):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            pass
+    if value in (None, ''):
+        return []
+    return value if isinstance(value, (list, tuple)) else [value]
+
+
+class ThirdPartyMapping:
+    """CIDR -> third party info lookup: exact match, then smallest parent subnet, then contained CIDRs."""
+
+    def __init__(self, entries, internal_ranges=()):
+        self.info_by_network = {}
+        self.cache = {}
+        self.internal_networks = [ipaddress.ip_network(cidr, strict=False) for cidr in internal_ranges]
+        for cidr, info in entries:
+            for network in parse_networks(cidr):
+                infos = self.info_by_network.setdefault(network, [])
+                if info and info not in infos:
+                    infos.append(info)
+        self.networks_by_version = {
+            version: sorted(network for network in self.info_by_network if network.version == version)
+            for version in (4, 6)
+        }
+        self.prefixes_by_version = {
+            version: sorted({network.prefixlen for network in networks}, reverse=True)
+            for version, networks in self.networks_by_version.items()
+        }
+
+    def __len__(self):
+        return len(self.info_by_network)
+
+    def get_info(self, network):
+        return ' | '.join(self.info_by_network[network]) or 'No info in mapping'
+
+    def is_internal(self, network):
+        if network.is_private:
+            return True
+        return any(
+            network.version == internal.version and network.subnet_of(internal)
+            for internal in self.internal_networks
+        )
+
+    def find_parent(self, network):
+        for prefix in self.prefixes_by_version[network.version]:
+            if prefix < network.prefixlen:
+                parent = network.supernet(new_prefix=prefix)
+                if parent in self.info_by_network:
+                    return parent
+        return None
+
+    def find_contained(self, network):
+        networks = self.networks_by_version[network.version]
+        contained = []
+        for candidate in networks[bisect_left(networks, network):]:
+            if candidate.network_address > network.broadcast_address:
+                break
+            contained.append(candidate)
+        return contained
+
+    def describe_network(self, network):
+        """Return the info lines of a network. Internal networks without a match return nothing."""
+        if network.prefixlen == 0:
+            return [f'{network} -> Any']
+        if network in self.info_by_network:
+            return [f'{network} -> {self.get_info(network)}']
+        parent = self.find_parent(network)
+        if parent:
+            return [f'{network} -> [in {parent}] {self.get_info(parent)}']
+        contained = self.find_contained(network)
+        if contained:
+            lines = [
+                f'{network} -> [contains {child}] {self.get_info(child)}'
+                for child in contained[:MAX_CONTAINED_MATCHES]
+            ]
+            if len(contained) > MAX_CONTAINED_MATCHES:
+                lines.append(f'{network} -> +{len(contained) - MAX_CONTAINED_MATCHES} more CIDRs in mapping')
+            return lines
+        if self.is_internal(network):
+            return []
+        return [f'{network} -> {NOT_FOUND}']
+
+    def describe_rule_side(self, value, nated_value):
+        """Return the info of a rule source or destination, including its NATed IPs."""
+        lines = self.describe(value) + [f'[NAT] {line}' for line in self.describe(nated_value)]
+        return '\n'.join(lines)
+
+    def describe(self, value):
+        """Return the third party info lines of a list of IPs/subnets."""
+        lines = []
+        for item in as_list(value):
+            key = str(item)
+            if key not in self.cache:
+                self.cache[key] = [
+                    line for network in parse_networks(key) for line in self.describe_network(network)
+                ]
+            lines.extend(self.cache[key])
+        return list(dict.fromkeys(lines))
+
+
+def read_mapping(file_path, sheet_name=None):
+    """Read columns A (CIDR) and D (Where match) from the external IPs workbook."""
+    workbook = load_workbook(file_path, read_only=True, data_only=True)
+    try:
+        if sheet_name and sheet_name not in workbook.sheetnames:
+            raise CommandError(f'Sheet "{sheet_name}" not found. Available sheets: {workbook.sheetnames}')
+        for name in [sheet_name] if sheet_name else workbook.sheetnames:
+            rows = workbook[name].iter_rows(values_only=True)
+            header = [str(cell or '').strip() for cell in next(rows, ())]
+            if (
+                len(header) > MAPPING_INFO_INDEX
+                and header[MAPPING_CIDR_INDEX] == MAPPING_CIDR_HEADER
+                and header[MAPPING_INFO_INDEX] == MAPPING_INFO_HEADER
+            ):
+                return [
+                    (row[MAPPING_CIDR_INDEX], str(row[MAPPING_INFO_INDEX] or '').strip())
+                    for row in rows
+                    if len(row) > MAPPING_INFO_INDEX and row[MAPPING_CIDR_INDEX]
+                ]
+    finally:
+        workbook.close()
+    raise CommandError(
+        f'No sheet with "{MAPPING_CIDR_HEADER}" in column A and "{MAPPING_INFO_HEADER}" in column D'
+    )
+
+
+def get_vpn_details(vpn):
+    if not vpn:
+        return None
+    details = {
+        'Name': vpn.name,
+        'Encryption method': vpn.encryption_method,
+        'IKE Phase 1: Data Integrity': vpn.ike_p1_data_integrity,
+        'IKE Phase 1: Diffie-Hellman group': vpn.ike_p1_diffie_hellman_group,
+        'IKE Phase 1: Encryption algorithm': vpn.ike_p1_encryption_algorithm,
+        'IKE Phase 2: Data Integrity': vpn.ike_p2_data_integrity,
+        'IKE Phase 2: PFS DH group': vpn.ike_p2_pfs_dh_grp,
+        'IKE Phase 2: Encryption algorithm': vpn.ike_p2_encryption_algorithm,
+    }
+    return [f'{name}: {value}' for name, value in details.items()]
+
+
+def get_rule_values(rule, rule_filter):
+    return [
+        ', '.join(rule_filter.get_playflows_rule_review_categories(rule)),
+        rule.tag.tag_name,
+        rule.comment_id,
+        rule.position,
+        rule.section,
+        rule.comment,
+        join_nat(rule.source, rule.nated_source),
+        join_nat(rule.destination, rule.nated_destination),
+        join_nat(rule.service, rule.nated_service),
+        rule.action,
+        rule.status,
+        rule.log,
+        rule.hits,
+        rule.first_hits,
+        rule.create_date,
+        rule.modified_date,
+        rule.update_hits,
+        rule.last_hits,
+        rule.wideness,
+        rule.application_list,
+        rule.ips_sensor,
+        ACTION_RULE.get(rule.action),
+        rule.tag.technology,
+        rule.tag.manager,
+        rule.tag.domain,
+        f'{rule.vpn_type}: {rule.vpn.name}' if rule.vpn_type and rule.vpn else None,
+        get_vpn_details(rule.vpn),
+    ]
+
+
+def get_qfr_values(rule):
+    history = [
+        f"{item.changed_at.date()}: {', '.join(item.categories) if item.categories else '-'}"
+        for item in rule.category_history.all()
+    ]
+    return [
+        history,
+        rule.remediation_ticket,
+        rule.remediation_status,
+        rule.remediation_comment,
+        rule.assignee,
+        rule.remediation_date,
+        rule.unique_id,
+        rule.tag.get_sla_display(),
+        rule.tag.risk_level,
+        rule.breached_date,
+    ]
+
+
+def get_user_values(rule):
+    # Sorted in Python instead of .first() to use the prefetched rows
+    fp_rules = sorted(rule.fk_fp_rule.all(), key=lambda item: item.pk)
+    if not fp_rules:
+        return [None] * len(USER_HEADERS)
+    fp_rule = fp_rules[0]
+    tickets = fp_rule.tickets.all()
+    if fp_rule.sources.all():
+        requester_source = 'Sources'
+    elif fp_rule.destinations.all():
+        requester_source = 'Destinations'
+    elif tickets:
+        requester_source = 'Comment'
+    else:
+        requester_source = 'No data found'
+    return [
+        ', '.join(str(item.ticket) for item in tickets),
+        ', '.join(str(email) for email in fp_rule.requester_emails or []),
+        requester_source,
+        fp_rule.last_send_mail,
+        fp_rule.admin_in_charge,
+    ]
+
+
+def format_value(value):
+    """Convert a rule value into a safe Excel value."""
+    if value is None:
+        return ''
+    if isinstance(value, bool):
+        return 'YES' if value else 'NO'
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, datetime):
+        return value.strftime('%Y-%m-%d %H:%M')
+    if isinstance(value, dict):
+        value = json.dumps(value, ensure_ascii=False)
+    elif isinstance(value, (list, tuple)):
+        value = '\n'.join(str(item) for item in value)
+    text = ILLEGAL_CHARACTERS.sub('', str(value))
+    if len(text) > EXCEL_CELL_LIMIT:
+        text = text[:EXCEL_CELL_LIMIT - len(TRUNCATED_SUFFIX)] + TRUNCATED_SUFFIX
+    return text
+
+
+class Command(BaseCommand):
+    help = 'Export the accepted external rules with third party info, one sheet per region split by external rule type'
+
+    def add_arguments(self, parser):
+        parser.add_argument('--mapping', required=True, help='Path of the External Firewall IPS List workbook')
+        parser.add_argument('--mapping-sheet', help='Sheet to read (default: the one with CIDR / Where match)')
+        parser.add_argument('--region', nargs='+', choices=REGIONS, default=REGIONS)
+        parser.add_argument('--qfr-details', action='store_true', help='Add the QFR details columns')
+        parser.add_argument('--user-details', action='store_true', help='Add the user details columns')
+        parser.add_argument('--output', help='Report path (default: MEDIA_ROOT/firewall/external_rules_tp_<date>.xlsx)')
+
+    def handle(self, *args, **options):
+        mapping_path = Path(options['mapping'])
+        if not mapping_path.is_file():
+            raise CommandError(f'Mapping file not found: {mapping_path}')
+
+        mapping = ThirdPartyMapping(read_mapping(mapping_path, options['mapping_sheet']), INTERNAL_CIDR_RANGES)
+        self.stdout.write(f'Mapping loaded: {len(mapping)} CIDRs')
+
+        output_path = Path(options['output'] or self.get_default_output())
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        workbook = Workbook(write_only=True)
+        for region in options['region']:
+            self.write_region_sheet(workbook, region, mapping, options['qfr_details'], options['user_details'])
+        workbook.save(str(output_path))
+
+        logger.info(f'External rules TP report generated: {output_path}')
+        self.stdout.write(self.style.SUCCESS(f'Report generated: {output_path}'))
+
+    @staticmethod
+    def get_default_output():
+        file_name = f'external_rules_tp_{datetime.now():%Y%m%d_%H%M}.xlsx'
+        return Path(settings.MEDIA_ROOT) / 'firewall' / file_name
+
+    @staticmethod
+    def get_rules_queryset(region, type_filter):
+        return (
+            PlayflowsRule.objects
+            .filter(type_filter, tag__region=region)
+            .exclude(deleted=True)
+            .exclude(tag__deleted=True)
+            .exclude(BLOCKING_ACTIONS)
+            .order_by('tag__tag_name', 'pk')
+        )
+
+    @staticmethod
+    def iter_rules(queryset, rule_ids, qfr_details, user_details):
+        """Yield the rules in batches: iterator() would ignore prefetch_related and cause N+1 queries."""
+        prefetch = ['category_history'] if qfr_details else []
+        if user_details:
+            prefetch += ['fk_fp_rule__sources', 'fk_fp_rule__destinations', 'fk_fp_rule__tickets']
+        queryset = queryset.select_related('tag', 'vpn').prefetch_related(*prefetch)
+        for start in range(0, len(rule_ids), RULES_BATCH_SIZE):
+            for rule in queryset.filter(pk__in=rule_ids[start:start + RULES_BATCH_SIZE]):
+                yield rule
+
+    def write_region_sheet(self, workbook, region, mapping, qfr_details, user_details):
+        rule_filter = PlayflowsRuleFilter()
+        headers = ['External Rule Type'] + RULE_HEADERS
+        headers += QFR_HEADERS if qfr_details else []
+        headers += USER_HEADERS if user_details else []
+        headers += TP_HEADERS
+
+        sheet = workbook.create_sheet(title=region.upper())
+        sheet.freeze_panes = 'A2'
+        for index, header in enumerate(headers, start=1):
+            sheet.column_dimensions[get_column_letter(index)].width = 70 if header in TP_HEADERS else 24
+        sheet.append([
+            self.build_cell(sheet, header, font=Font(bold=True, color='FFFFFF'), fill=HEADER_FILL)
+            for header in headers
+        ])
+
+        row_number = 1
+        for type_name, type_filter in EXTERNAL_RULE_TYPES:
+            queryset = self.get_rules_queryset(region, type_filter)
+            rule_ids = list(queryset.values_list('pk', flat=True))
+            self.stdout.write(f'{region.upper()} - {type_name}: {len(rule_ids)} rules')
+
+            title = f'{type_name} ({len(rule_ids)} rules)'
+            sheet.append([
+                self.build_cell(sheet, title if index == 0 else '', font=Font(bold=True), fill=SECTION_FILL)
+                for index in range(len(headers))
+            ])
+            row_number += 1
+
+            for rule in self.iter_rules(queryset, rule_ids, qfr_details, user_details):
+                values = [type_name] + get_rule_values(rule, rule_filter)
+                values += get_qfr_values(rule) if qfr_details else []
+                values += get_user_values(rule) if user_details else []
+                values += [
+                    mapping.describe_rule_side(rule.source, rule.nated_source),
+                    mapping.describe_rule_side(rule.destination, rule.nated_destination),
+                ]
+                values = [format_value(value) for value in values]
+                row_number += 1
+                lines = max(str(value).count('\n') + 1 for value in values)
+                sheet.row_dimensions[row_number].height = min(lines, MAX_ROW_LINES) * LINE_HEIGHT
+                sheet.append([self.build_cell(sheet, value) for value in values])
+        sheet.auto_filter.ref = f'A1:{get_column_letter(len(headers))}{row_number}'
+
+    @staticmethod
+    def build_cell(sheet, value, font=None, fill=None):
+        cell = WriteOnlyCell(sheet, value=value)
+        if isinstance(value, str):
+            cell.data_type = 's'  # Never evaluate rule text as a formula
+        cell.alignment = CELL_ALIGNMENT
+        if font:
+            cell.font = font
+        if fill:
+            cell.fill = fill
+        return cell
