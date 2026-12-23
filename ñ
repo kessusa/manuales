@@ -1,0 +1,23 @@
+Modifica hosting/management/commands/waf_logs_preprocess.py para generar una muestra variada de eventos WAF que después etiquetará un LLM. Python 3.7, estilo actual, sin dependencias nuevas, sin tests unitarios y sin tocar elasticsearch_api.py ni get_waf_ml_logs_query. Devuélveme completas las funciones nuevas o modificadas.
+
+1. Añade --sample_events (por defecto 10000 por tecnología). En este modo no se generan patterns ni balanced, ni se escribe el CSV con todos los eventos.
+
+2. Recorre las ventanas con --step_hours 25 por defecto en este modo, para rotar por las 24 horas. No apliques max_hits_per_window por defecto: cortaría las horas punta.
+
+3. Define la firma de cada evento: VS + waf_rule_id + url_path_normalized + waf_match_element + forma del payload (letras a "a", dígitos a "0", repeticiones colapsadas, primeros 100 caracteres).
+
+4. Agrupa por (acción, VS, hora del día). VS es vs_name, o vs_ip si falta. En cada grupo conserva un evento por firma y como máximo 20 firmas: las 20 con menor hash SHA-256 de la firma más una semilla. Así la memoria queda acotada y un VS ruidoso no domina.
+
+5. Selección final: mitad rejected y mitad flagged en AVI; mitad blocked y mitad alerted en F5. Dentro de cada acción reparte por turnos entre VS y, dentro de cada VS, entre horas. Máximo 3 eventos por firma en total. Si una acción no llega a su cuota, no dupliques: indícalo en el resumen.
+
+6. Cobertura: compara los VS vistos con los de AviIwaf o F5Asm (region__iexact). Para los que falten, busca en todo el rango usando el parámetro vs_ips de get_waf_ml_logs_query, con un máximo de 200 eventos por VS y acción. Lista en el resumen los que sigan sin eventos.
+
+7. Evaluación: guarda aparte 1000 eventos por tecnología elegidos totalmente al azar entre los eventos limpios de las ventanas (reservoir sampling), sin balancear. Excluye sus firmas de la muestra de entrenamiento.
+
+8. Limpieza: elimina siempre los errores de WAF_ENGINE_ERROR_PATTERNS y los escáneres Qualys. No descartes métodos HTTP inválidos: márcalos con is_invalid_method=1. Trunca waf_match_value a 2000 caracteres.
+
+9. Errores: captura por ventana solo errores de Elasticsearch y RuntimeError. Reintenta cada página 3 veces. Si falla la primera ventana, lanza CommandError. Si falla alguna, termina con WARNING.
+
+10. Salida: waf_events_train_{technology}_{region}.csv y waf_events_eval_{technology}_{region}.csv, con una columna technology y las columnas vacías llm_label, llm_confidence y llm_reason.
+
+11. Resumen: eventos por acción, por hora y por VS (mínimo, mediana y máximo), VS sin eventos y porcentaje con waf_match_value vacío.
