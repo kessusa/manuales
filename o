@@ -1,0 +1,642 @@
+import hashlib
+import ipaddress
+import logging
+import math
+import os
+import random
+import re
+import time
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+from itertools import zip_longest
+from urllib.parse import unquote_plus
+
+import numpy as np
+import pandas as pd
+from django.conf import settings
+from django.core.management.base import BaseCommand, CommandError
+
+from API_cnx.elasticsearch_api import ElasticsearchAPI
+from hosting.models import AviIwaf, F5Asm
+from utils.elasticsearch_filters import get_waf_ml_logs_query
+
+logger = logging.getLogger('rss')
+
+INDEX_NAME = 'csirt-*-ips-*'
+
+AVI_EXTRACTED_FIELDS = [
+    '@timestamp', 'source.ip', 'original_client_ip', 'http.request.x_forwarded_for',
+    'destination.ip', 'destination.port', 'waf.vs.ip', 'waf.vs.name', 'url.domain', 'url.path',
+    'http.request.method', 'user_agent.original', 'event.action', 'avi.request_id',
+    'waf.rule.id', 'waf.rule.name', 'waf.rule.group', 'waf.rule.description', 'waf.rule.match_value',
+    'avi.waf_log.rule_logs',
+]
+F5_EXTRACTED_FIELDS = [
+    '@timestamp', 'source.ip', 'http.request.header.f5_clientip', 'http.request.header.x_forwarded_for',
+    'destination.ip', 'destination.port', 'f5.policy_name', 'f5.vs_name', 'f5.request_status', 'f5.supportid',
+    'f5.sig_ids', 'f5.sig_names', 'f5.staged_sig_ids', 'f5.staged_sig_names', 'f5.violations',
+    'f5.sub_violations', 'f5.attack_type', 'f5.violation_rating', 'f5.threat_campaign_names',
+    'f5.ip_address_intelligence', 'url.path', 'url.query', 'http.request.method',
+    'http.response.status_code', 'user_agent.original',
+]
+EXTRACTED_FIELDS = {'avi': AVI_EXTRACTED_FIELDS, 'f5': F5_EXTRACTED_FIELDS}
+MANDATORY_FIELDS = {
+    'avi': ['timestamp', 'client_ip', 'event_action', 'url_path', 'waf_rule_id'],
+    'f5': ['timestamp', 'client_ip', 'event_action', 'vs_name', 'waf_rule_id'],
+}
+
+VALID_HTTP_METHODS = {
+    'GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS',
+    'CONNECT', 'TRACE', 'PROPFIND', 'MKCOL', 'COPY', 'MOVE', 'LOCK', 'UNLOCK',
+}
+NULL_LIKE_VALUES = {'', 'none', 'null', 'nan', 'n/a', '-'}
+WAF_ENGINE_ERROR_PATTERNS = (
+    'regex execution limit exceeded',
+    'processing stopped',
+    'processing aborted:',
+)
+QUALYS_SCANNER_NETWORKS = (
+    ipaddress.ip_network('144.24.249.196/31'),
+    ipaddress.ip_network('154.59.121.0/24'),
+    ipaddress.ip_network('64.39.96.0/20'),
+    ipaddress.ip_network('139.87.112.0/23'),
+)
+KNOWN_ATTACK_PATTERN_RE = re.compile(
+    r'('
+    r'/bin/sh|/shell\b|/sdk\b|/remote/fgt_lang|/tmui/|/api/v2/cmdb/system/admin/admin|'
+    r'/\+csco.*/\+|/telerik\.web\.ui\.webresource\.axd|alert\s*\(.*document\.domain|'
+    r'<script>alert|/win\.ini|phpinfo\s*\(|/wp-config|/wp-admin|/wp-login\.php|/xmlrpc\.php|'
+    r'/phpmyadmin/|/vendor/phpunit/|/web\.config|http://169\.254\.|etc/passwd|'
+    r'\.git\b|\.svn\b|nmap|sftp-config|/\.env\b|\.htaccess|\.htpasswd|/\.\./|'
+    r'\.(?:sql|bak|backup|old|pwd|cfg|key|sh|dll|inc)(?:/|$)'
+    r')',
+    re.IGNORECASE,
+)
+CONTROL_CHARS_RE = re.compile(r'[\r\n\t\x00]+')
+SPECIAL_CHARS_RE = re.compile(r'[%\"\'<>;(){}|\\]|\.\.')
+UUID_SEGMENT_RE = re.compile(
+    r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
+    re.IGNORECASE,
+)
+HEX_SEGMENT_RE = re.compile(r'(?<=/)([0-9a-f]{16,})(?=/|$)', re.IGNORECASE)
+NUM_SEGMENT_RE = re.compile(r'(?<=/)\d+(?=/|$)')
+
+ACTIONS = {'avi': ('rejected', 'flagged'), 'f5': ('blocked', 'alerted')}
+REGION_TIMEZONES = {'emea': 'Europe/Paris', 'apac': 'Asia/Singapore', 'amer': 'America/New_York'}
+LABEL_COLUMNS = ('llm_label', 'llm_confidence', 'llm_reason')
+MAX_RETRIES = 3
+MAX_SIGNATURES_PER_GROUP = 20
+MAX_EVENTS_PER_SIGNATURE = 3
+MAX_COVERAGE_EVENTS = 200
+MAX_PAYLOAD_LENGTH = 2000
+EVAL_SHARE = 5  # 1 out of 5 signatures is reserved for evaluation
+
+LETTERS_RE = re.compile(r'[^\W\d_]+')
+DIGITS_RE = re.compile(r'\d+')
+
+
+def _text(value):
+    return '' if value is None or pd.isna(value) else str(value)
+
+
+def _get_nested_value(source, dotted_key):
+    if dotted_key in source:
+        value = source[dotted_key]
+    else:
+        value = source
+        for part in dotted_key.split('.'):
+            if isinstance(value, dict) and part in value:
+                value = value[part]
+            else:
+                return None
+
+    if isinstance(value, list):
+        non_empty = [item for item in value if item is not None]
+        if not non_empty:
+            return None
+        if len(non_empty) == 1:
+            return non_empty[0]
+        return ','.join(str(item) for item in non_empty)
+    return value
+
+
+def _extract_match_elements(source):
+    rule_logs = ((source.get('avi') or {}).get('waf_log') or {}).get('rule_logs')
+    if rule_logs is None:
+        rule_logs = source.get('avi.waf_log.rule_logs')
+    if isinstance(rule_logs, dict):
+        rule_logs = [rule_logs]
+
+    elements = []
+    for log_entry in rule_logs or []:
+        matches = log_entry.get('matches') or [] if isinstance(log_entry, dict) else []
+        if isinstance(matches, dict):
+            matches = [matches]
+        for match in matches:
+            element = match.get('match_element') if isinstance(match, dict) else None
+            if element and str(element) not in elements:
+                elements.append(str(element))
+    return '|'.join(elements) or None
+
+
+def _sanitize_text(value):
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return None
+    cleaned = CONTROL_CHARS_RE.sub(' ', str(value)).strip()
+    return None if cleaned.lower() in NULL_LIKE_VALUES else cleaned
+
+
+def _parse_valid_ip(value):
+    cleaned = _sanitize_text(value)
+    if not cleaned:
+        return None
+    try:
+        return str(ipaddress.ip_address(cleaned.split(',')[0].strip()))
+    except ValueError:
+        return None
+
+
+def _is_qualys_ip(ip_str):
+    if not ip_str:
+        return False
+    ip_obj = ipaddress.ip_address(ip_str)
+    return any(ip_obj in network for network in QUALYS_SCANNER_NETWORKS)
+
+
+def _ip_to_subnet(ip_str):
+    prefix = 48 if ':' in ip_str else 24
+    return str(ipaddress.ip_network(f'{ip_str}/{prefix}', strict=False))
+
+
+def _normalize_url_path(path):
+    normalized = path.split('?', 1)[0]
+    normalized = UUID_SEGMENT_RE.sub('{uuid}', normalized)
+    normalized = HEX_SEGMENT_RE.sub('{hex}', normalized)
+    return NUM_SEGMENT_RE.sub('{num}', normalized)
+
+
+def _matches_known_attack(*values):
+    """Check raw and URL-decoded values (up to double encoding)."""
+    for value in values:
+        for _ in range(3):
+            if KNOWN_ATTACK_PATTERN_RE.search(value):
+                return 1
+            value = unquote_plus(value)
+    return 0
+
+
+def _shannon_entropy(text):
+    if not text:
+        return 0.0
+    length = len(text)
+    entropy = -sum((cnt / length) * math.log2(cnt / length) for cnt in Counter(text).values())
+    return round(entropy, 4)
+
+
+def normalize_hit(hit, technology):
+    """Map an AVI or F5 document to a common set of columns."""
+    source = hit.get('_source')
+    if not isinstance(source, dict) or not source:
+        return None
+
+    def get(dotted_key):
+        return _sanitize_text(_get_nested_value(source, dotted_key))
+
+    row = {
+        'timestamp': get('@timestamp'),
+        'source_ip': get('source.ip'),
+        'destination_ip': get('destination.ip'),
+        'destination_port': get('destination.port'),
+        'url_path': get('url.path'),
+        'http_method': get('http.request.method'),
+        'user_agent': get('user_agent.original'),
+    }
+    if technology == 'f5':
+        violations = get('f5.violations')
+        sub_violations = get('f5.sub_violations')
+        details = (violations, sub_violations, get('f5.threat_campaign_names'), get('f5.ip_address_intelligence'))
+        x_forwarded_for = get('http.request.header.x_forwarded_for')
+        row.update({
+            'client_ip': (
+                _parse_valid_ip(get('http.request.header.f5_clientip'))
+                or _parse_valid_ip(x_forwarded_for)
+                or row['source_ip']
+            ),
+            'x_forwarded_for': x_forwarded_for,
+            'vs_ip': row['destination_ip'],
+            'vs_name': get('f5.vs_name'),
+            'policy_name': get('f5.policy_name'),
+            'url_domain': None,
+            'http_status_code': get('http.response.status_code'),
+            'violation_rating': get('f5.violation_rating'),
+            'event_action': get('f5.request_status'),
+            'request_id': get('f5.supportid'),
+            'waf_rule_id': get('f5.sig_ids') or get('f5.staged_sig_ids') or violations,
+            'waf_rule_name': get('f5.sig_names') or get('f5.staged_sig_names') or violations,
+            'waf_rule_group': get('f5.attack_type'),
+            'waf_rule_description': ' | '.join(detail for detail in details if detail) or None,
+            'waf_match_element': sub_violations or violations,
+            'waf_match_value': get('url.query'),
+        })
+    else:
+        row.update({
+            'client_ip': get('original_client_ip') or row['source_ip'],
+            'x_forwarded_for': get('http.request.x_forwarded_for'),
+            'vs_ip': get('waf.vs.ip'),
+            'vs_name': get('waf.vs.name'),
+            'policy_name': None,
+            'url_domain': get('url.domain'),
+            'http_status_code': None,
+            'violation_rating': None,
+            'event_action': get('event.action'),
+            'request_id': get('avi.request_id'),
+            'waf_rule_id': get('waf.rule.id'),
+            'waf_rule_name': get('waf.rule.name'),
+            'waf_rule_group': get('waf.rule.group'),
+            'waf_rule_description': get('waf.rule.description'),
+            'waf_match_element': _extract_match_elements(source),
+            'waf_match_value': get('waf.rule.match_value'),
+        })
+    return row
+
+
+def clean_waf_logs_df(df, start_dt, end_dt, technology):
+    """Drop malformed events, WAF engine errors, Qualys scans and duplicates."""
+    stats = Counter(raw_rows=len(df))
+
+    def keep(frame, mask, reason):
+        stats[reason] += int((~mask).sum())
+        return frame[mask].copy()
+
+    df = keep(df, df[MANDATORY_FIELDS[technology]].notna().all(axis=1), 'dropped_missing_mandatory')
+
+    df['timestamp'] = pd.to_datetime(df['timestamp'], utc=True, errors='coerce')
+    df = keep(df, (df['timestamp'] >= start_dt) & (df['timestamp'] < end_dt), 'dropped_invalid_timestamp')
+
+    vs_ip_missing = df['vs_ip'].isna()
+    for column in ('client_ip', 'source_ip', 'destination_ip', 'vs_ip'):
+        df[column] = [_parse_valid_ip(value) for value in df[column]]
+    df = keep(df, df['client_ip'].notna() & (vs_ip_missing | df['vs_ip'].notna()), 'dropped_invalid_ip')
+
+    port = pd.to_numeric(df['destination_port'], errors='coerce')
+    df = keep(df, df['destination_port'].isna() | port.between(1, 65535), 'dropped_invalid_port')
+
+    # Unusual methods can be an attack signal, so they are flagged instead of dropped
+    methods = [value.upper() if isinstance(value, str) else None for value in df['http_method']]
+    df['is_invalid_method'] = [int(method is not None and method not in VALID_HTTP_METHODS) for method in methods]
+    df['http_method'] = [method if method in VALID_HTTP_METHODS or method is None else 'INVALID' for method in methods]
+    df['event_action'] = [value.lower() for value in df['event_action']]
+
+    is_noise = [
+        any(pattern in _text(description).lower() for pattern in WAF_ENGINE_ERROR_PATTERNS)
+        or 'qualys' in _text(user_agent).lower()
+        or _is_qualys_ip(client_ip)
+        or _is_qualys_ip(_parse_valid_ip(x_forwarded_for))
+        for description, user_agent, client_ip, x_forwarded_for in zip(
+            df['waf_rule_description'], df['user_agent'], df['client_ip'], df['x_forwarded_for'],
+        )
+    ]
+    df = keep(df, ~pd.Series(is_noise, index=df.index, dtype=bool), 'dropped_scanners_or_errors')
+    df = keep(df, ~df.duplicated(), 'dropped_duplicates')
+    stats['clean_rows'] = len(df)
+    return df, stats
+
+
+def add_ml_features(df, local_timezone):
+    local_ts = df['timestamp'].dt.tz_convert(local_timezone)
+    df['hour_of_day'] = local_ts.dt.hour
+    df['day_of_week'] = local_ts.dt.dayofweek
+    df['is_weekend'] = (df['day_of_week'] >= 5).astype(int)
+    df['is_business_hours'] = ((df['is_weekend'] == 0) & df['hour_of_day'].between(7, 19)).astype(int)
+
+    url_paths = [_text(value) for value in df['url_path']]
+    df['url_path_normalized'] = [_normalize_url_path(path) for path in url_paths]
+    df['url_path_length'] = [len(path) for path in url_paths]
+    df['url_path_depth'] = [path.count('/') for path in url_paths]
+    df['url_special_char_count'] = [len(SPECIAL_CHARS_RE.findall(path)) for path in url_paths]
+
+    match_values = [_text(value) for value in df['waf_match_value']]
+    df['match_value_length'] = [len(value) for value in match_values]
+    df['match_value_entropy'] = [_shannon_entropy(value) for value in match_values]
+    df['matches_known_attack_pattern'] = [
+        _matches_known_attack(path, value) for path, value in zip(url_paths, match_values)
+    ]
+    df['waf_match_value'] = [value[:MAX_PAYLOAD_LENGTH] for value in match_values]
+
+    df['has_x_forwarded_for'] = df['x_forwarded_for'].notna().astype(int)
+    df['is_private_client_ip'] = [int(ipaddress.ip_address(value).is_private) for value in df['client_ip']]
+    df['client_ip_subnet'] = [_ip_to_subnet(value) for value in df['client_ip']]
+    df['timestamp'] = df['timestamp'].dt.strftime('%Y-%m-%dT%H:%M:%SZ')
+    return df
+
+
+def _event_signature(row, seed):
+    """Hash VS, rule, normalized path, matched element and payload shape."""
+    payload_shape = DIGITS_RE.sub('0', LETTERS_RE.sub('a', _text(row['waf_match_value'])))[:100]
+    parts = (
+        str(seed),
+        _text(row['vs_name']) or _text(row['vs_ip']),
+        _text(row['waf_rule_id']),
+        _normalize_url_path(_text(row['url_path'])),
+        _text(row['waf_match_element']),
+        payload_shape,
+    )
+    return hashlib.sha256('\x00'.join(parts).encode('utf-8', 'replace')).hexdigest()
+
+
+def _interleave(lists):
+    """Take one item from each list in turns."""
+    return [item for turn in zip_longest(*lists) for item in turn if item is not None]
+
+
+class EventSampler:
+    """Keep a bounded and diverse training sample plus a random evaluation sample."""
+
+    def __init__(self, eval_size, seed):
+        self.eval_size = eval_size
+        self.seed = seed
+        self.rng = random.Random(seed)
+        self.groups = defaultdict(dict)
+        self.eval_rows = []
+        self.eval_seen = 0
+        self.events_per_signature = Counter()
+
+    def add(self, row, use_for_eval=True):
+        signature = _event_signature(row, self.seed)
+        row['signature_id'] = signature[:16]
+
+        # Each signature belongs to a single dataset, so evaluation never repeats training patterns
+        if int(signature[-8:], 16) % EVAL_SHARE == 0:
+            if use_for_eval:
+                self._add_eval(row)
+            return
+
+        vs_key = _text(row['vs_name']) or _text(row['vs_ip'])
+        group = self.groups[(row['event_action'], vs_key, row['local_hour'])]
+        if signature in group:
+            return
+        # Keeping the lowest hashes is a random choice of signatures, regardless of their volume
+        if len(group) >= MAX_SIGNATURES_PER_GROUP:
+            highest = max(group)
+            if signature > highest:
+                return
+            del group[highest]
+        group[signature] = row
+
+    def _add_eval(self, row):
+        self.eval_seen += 1
+        if len(self.eval_rows) < self.eval_size:
+            self.eval_rows.append(row)
+            return
+        idx = self.rng.randrange(self.eval_seen)
+        if idx < self.eval_size:
+            self.eval_rows[idx] = row
+
+    def select_training(self, action, quota):
+        """Spread the quota across virtual services and, inside each one, across hours."""
+        hours_by_vs = defaultdict(list)
+        for (group_action, vs_key, _), group in sorted(self.groups.items(), key=lambda item: item[0]):
+            if group_action == action:
+                hours_by_vs[vs_key].append([group[signature] for signature in sorted(group)])
+
+        vs_lists = []
+        for hour_lists in hours_by_vs.values():
+            self.rng.shuffle(hour_lists)
+            vs_lists.append(_interleave(hour_lists))
+        self.rng.shuffle(vs_lists)
+
+        selected = []
+        for row in _interleave(vs_lists):
+            if len(selected) >= quota:
+                break
+            if self.events_per_signature[row['signature_id']] < MAX_EVENTS_PER_SIGNATURE:
+                self.events_per_signature[row['signature_id']] += 1
+                selected.append(row)
+        return selected
+
+
+# waf_logs_preprocess
+class Command(BaseCommand):
+    help = 'Build a diverse sample of WAF events (all virtual services and hours) for LLM labeling'
+
+    def add_arguments(self, parser):
+        parser.add_argument('--region', type=str, default='emea', choices=['emea', 'apac', 'amer'])
+        parser.add_argument('--technology', type=str, default='all', choices=['all', 'avi', 'f5'],
+                            help='Technology to extract (default: all, one after the other)')
+        parser.add_argument('--days', type=int, default=120, help='Lookback window in days')
+        parser.add_argument('--start_date', type=str, default=None, help='Optional start date (YYYY-MM-DD)')
+        parser.add_argument('--end_date', type=str, default=None, help='Optional end date (YYYY-MM-DD)')
+        parser.add_argument('--step_hours', type=int, default=25, help='Hours between 1-hour windows')
+        parser.add_argument('--sample_events', type=int, default=10000, help='Training events per technology')
+        parser.add_argument('--eval_events', type=int, default=1000, help='Random evaluation events per technology')
+        parser.add_argument('--max_hits_per_window', type=int, default=None, help='Only for quick tests')
+        parser.add_argument('--skip_coverage', action='store_true', help='Do not search for missing VS')
+        parser.add_argument('--chunk_size', type=int, default=settings.CHUNK_SIZE)
+        parser.add_argument('--seed', type=int, default=42)
+        parser.add_argument('--output_dir', type=str, default=os.path.join(settings.MEDIA_ROOT, 'waf_ml'))
+
+    def handle(self, *args, **options):
+        self.region = options['region']
+        self.chunk_size = options['chunk_size']
+        start_dt, end_dt = self._resolve_date_range(options)
+        technologies = list(ACTIONS) if options['technology'] == 'all' else [options['technology']]
+        os.makedirs(options['output_dir'], exist_ok=True)
+
+        self.elastic_obj = ElasticsearchAPI(region=self.region)
+        self.client = self.elastic_obj.elasticsearch_db()
+
+        failed = []
+        for technology in technologies:
+            self.stdout.write(f'=== {technology.upper()} / {self.region} ===')
+            try:
+                train_rows, eval_rows = self._sample_technology(technology, start_dt, end_dt, options)
+            except RuntimeError as exc:
+                failed.append(technology)
+                logger.error(f'{technology} extraction failed: {exc}')
+                self.stdout.write(self.style.ERROR(f'{technology} extraction failed: {exc}'))
+                continue
+            self._write_dataset(train_rows, options['output_dir'], 'train')
+            self._write_dataset(eval_rows, options['output_dir'], 'eval')
+
+        if failed:
+            raise CommandError(f'Extraction failed for: {", ".join(failed)}')
+
+    def _sample_technology(self, technology, start_dt, end_dt, options):
+        self.technology = technology
+        self.sampler = EventSampler(options['eval_events'], options['seed'])
+        self.totals = Counter()
+        self.seen_vs_ips = set()
+
+        inventory_vs_ips = set() if options['skip_coverage'] else self._load_inventory_vs_ips()
+        self._scan_windows(start_dt, end_dt, max(1, options['step_hours']), options['max_hits_per_window'])
+        missing_vs_ips = sorted(inventory_vs_ips - self.seen_vs_ips)
+        if missing_vs_ips:
+            self._cover_missing_vs(missing_vs_ips, start_dt, end_dt)
+
+        quota = options['sample_events'] // 2
+        train_rows = []
+        for action in ACTIONS[technology]:
+            selected = self.sampler.select_training(action, quota)
+            train_rows.extend(selected)
+            if len(selected) < quota:
+                self.stdout.write(self.style.WARNING(f'Only {len(selected)} of {quota} {action} events available'))
+        self.sampler.rng.shuffle(train_rows)
+        self._write_summary(train_rows, inventory_vs_ips)
+        return train_rows, self.sampler.eval_rows
+
+    def _resolve_date_range(self, options):
+        try:
+            end_dt = (
+                datetime.strptime(options['end_date'], '%Y-%m-%d').replace(tzinfo=timezone.utc)
+                if options['end_date']
+                else datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+            )
+            start_dt = (
+                datetime.strptime(options['start_date'], '%Y-%m-%d').replace(tzinfo=timezone.utc)
+                if options['start_date']
+                else end_dt - timedelta(days=options['days'])
+            )
+        except ValueError as exc:
+            raise CommandError(f'Invalid date: {exc}')
+        if start_dt >= end_dt:
+            raise CommandError('start_date must be earlier than end_date')
+        return start_dt, end_dt
+
+    def _load_inventory_vs_ips(self):
+        model = F5Asm if self.technology == 'f5' else AviIwaf
+        queryset = model.objects.filter(region__iexact=self.region).order_by()
+        vs_ips = {_parse_valid_ip(vs_ip) for vs_ip in queryset.values_list('vs_ip', flat=True).distinct()}
+        vs_ips.discard(None)
+        return vs_ips
+
+    def _fetch_page(self, elastic_query, page_size, last_sort_values):
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                if last_sort_values is None:
+                    result = self.elastic_obj.search(
+                        self.client, INDEX_NAME, elastic_query, EXTRACTED_FIELDS[self.technology],
+                        start=0, page_size=page_size, search_type_field='_source',
+                    )
+                else:
+                    result = self.elastic_obj.search_after(
+                        self.client, INDEX_NAME, elastic_query, page_size,
+                        EXTRACTED_FIELDS[self.technology], last_sort_values, search_type_field='_source',
+                    )
+                if result:
+                    return result.get('hits', {}).get('hits', [])
+                error = 'empty response'
+            except Exception as exc:
+                error = exc
+            logger.warning(f'Elasticsearch attempt {attempt}/{MAX_RETRIES} failed: {error}')
+            if attempt < MAX_RETRIES:
+                time.sleep(5 * attempt)
+        raise RuntimeError(f'Elasticsearch failed after {MAX_RETRIES} attempts: {error}')
+
+    def _iter_pages(self, elastic_query, max_hits=None):
+        fetched = 0
+        last_sort_values = None
+        while True:
+            page_size = min(self.chunk_size, max_hits - fetched) if max_hits else self.chunk_size
+            hits = self._fetch_page(elastic_query, page_size, last_sort_values)
+            if hits:
+                yield hits
+            fetched += len(hits)
+            if len(hits) < page_size or (max_hits and fetched >= max_hits):
+                return
+            last_sort_values = hits[-1].get('sort')
+            if not last_sort_values:
+                raise RuntimeError('Elasticsearch hits have no sort values, pagination is not possible')
+
+    def _scan_windows(self, start_dt, end_dt, step_hours, max_hits):
+        window_start = start_dt
+        while window_start < end_dt:
+            window_end = min(window_start + timedelta(hours=1), end_dt)
+            elastic_query = get_waf_ml_logs_query(window_start, window_end, technology=self.technology)
+            events_before = self.totals['raw_rows']
+            try:
+                for hits in self._iter_pages(elastic_query, max_hits):
+                    self._process_hits(hits, window_start, window_end)
+            except RuntimeError as exc:
+                if not self.totals['windows_ok']:
+                    raise RuntimeError(f'First window failed: {exc}')
+                self.totals['failed_windows'] += 1
+                logger.error(f'Window {window_start.isoformat()} failed: {exc}')
+            else:
+                self.totals['windows_ok'] += 1
+            self.stdout.write(f'{window_start.isoformat()}: {self.totals["raw_rows"] - events_before} events')
+            window_start += timedelta(hours=step_hours)
+
+    def _cover_missing_vs(self, vs_ips, start_dt, end_dt):
+        self.stdout.write(f'Searching events for {len(vs_ips)} VS not seen in the sampled hours')
+        for vs_ip in vs_ips:
+            for action in ACTIONS[self.technology]:
+                elastic_query = get_waf_ml_logs_query(
+                    start_dt, end_dt, technology=self.technology, vs_ips=[vs_ip], actions=[action],
+                )
+                try:
+                    for hits in self._iter_pages(elastic_query, MAX_COVERAGE_EVENTS):
+                        self._process_hits(hits, start_dt, end_dt, use_for_eval=False)
+                except RuntimeError as exc:
+                    self.totals['failed_vs_searches'] += 1
+                    logger.error(f'Coverage search failed for {vs_ip} ({action}): {exc}')
+
+    def _process_hits(self, hits, start_dt, end_dt, use_for_eval=True):
+        rows = []
+        for hit in hits:
+            row = normalize_hit(hit, technology=self.technology)
+            if row is None:
+                self.totals['dropped_empty'] += 1
+                continue
+            rows.append(row)
+        if not rows:
+            return
+
+        df, stats = clean_waf_logs_df(pd.DataFrame(rows), start_dt, end_dt, self.technology)
+        self.totals.update(stats)
+        if df.empty:
+            return
+
+        df['local_hour'] = df['timestamp'].dt.tz_convert(REGION_TIMEZONES[self.region]).dt.hour
+        self.totals['empty_payload'] += int(df['waf_match_value'].isna().sum())
+        self.seen_vs_ips.update(df['vs_ip'].dropna())
+        df['technology'] = self.technology
+        for row in df.to_dict('records'):
+            self.sampler.add(row, use_for_eval)
+
+    def _write_dataset(self, rows, output_dir, name):
+        if not rows:
+            self.stdout.write(self.style.WARNING(f'No events for the {name} dataset'))
+            return
+        df = add_ml_features(pd.DataFrame(rows), REGION_TIMEZONES[self.region]).drop(columns=['local_hour'])
+        df.insert(0, 'technology', df.pop('technology'))
+        for column in LABEL_COLUMNS:
+            df[column] = ''
+
+        path = os.path.join(output_dir, f'waf_events_{name}_{self.technology}_{self.region}.csv')
+        df.to_csv(path, index=False, encoding='utf-8')
+        self.stdout.write(f'{name}: {len(df)} events saved to {path}')
+
+    def _write_summary(self, train_rows, inventory_vs_ips):
+        clean_rows = self.totals['clean_rows']
+        vs_counts = pd.Series(
+            [_text(row['vs_name']) or _text(row['vs_ip']) for row in train_rows], dtype=object,
+        ).value_counts()
+        hour_counts = Counter(row['local_hour'] for row in train_rows)
+
+        self.stdout.write(f'Totals: {dict(self.totals)}')
+        self.stdout.write(f'Training events by action: {dict(Counter(row["event_action"] for row in train_rows))}')
+        self.stdout.write(f'Training events by local hour: {dict(sorted(hour_counts.items()))}')
+        if len(vs_counts):
+            self.stdout.write(
+                f'Training VS: {len(vs_counts)} (events per VS: min {vs_counts.min()}, '
+                f'median {vs_counts.median():.0f}, max {vs_counts.max()})'
+            )
+        if clean_rows:
+            self.stdout.write(f'Events without payload: {100 * self.totals["empty_payload"] / clean_rows:.1f}%')
+        if inventory_vs_ips:
+            without_events = sorted(inventory_vs_ips - self.seen_vs_ips)
+            self.stdout.write(f'Inventory VS without events: {len(without_events)} {without_events[:20]}')
+
+        failures = self.totals['failed_windows'] + self.totals['failed_vs_searches']
+        style = self.style.WARNING if failures else self.style.SUCCESS
+        self.stdout.write(style(f'Finished with {failures} failed searches'))
